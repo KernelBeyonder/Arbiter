@@ -406,22 +406,7 @@ pub(crate) async fn execute_with_scheduler(
         let Some(res) = results.get(&node.id) else {
             continue;
         };
-        let node_edges: Vec<Value> = graph
-            .edges
-            .iter()
-            .filter(|e| e.src == node.id || e.dst == node.id)
-            .map(|e| {
-                json!({
-                    "src": e.src,
-                    "dst": e.dst,
-                    "kind": e.kind,
-                    "resolved_action": e.resolved_action,
-                    "decided_by": e.decided_by,
-                    "reason": e.decision_reason.as_deref().unwrap_or(&e.reason),
-                })
-            })
-            .collect();
-
+        let node_edges = audit_edges(graph, &node.id);
         let outcome = if res.cancelled {
             "cancelled"
         } else if res.exit_code == 0 {
@@ -642,4 +627,28 @@ pub async fn run_cli() -> i32 {
             0
         }
     }
+}
+
+#[cfg(feature = "bench-internals")]
+#[doc(hidden)]
+pub fn benchmark_audit_edges(graph: &ExecutionGraph, id: &str) -> Vec<Value> {
+    audit_edges(graph, id)
+}
+
+fn audit_edges(graph: &ExecutionGraph, id: &str) -> Vec<Value> {
+    graph
+        .edges
+        .iter()
+        .filter(|e| e.src == id || e.dst == id)
+        .map(|e| {
+            json!({
+                "src": e.src,
+                "dst": e.dst,
+                "kind": e.kind,
+                "resolved_action": e.resolved_action,
+                "decided_by": e.decided_by,
+                "reason": e.decision_reason.as_deref().unwrap_or(&e.reason),
+            })
+        })
+        .collect()
 }

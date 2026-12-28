@@ -48,3 +48,8 @@ uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
 tempfile = "3"
+
+[[bench]]
+name = "runtime"
+harness = false
+required-features = ["bench-internals"]
