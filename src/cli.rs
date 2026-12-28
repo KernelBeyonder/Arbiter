@@ -329,6 +329,25 @@ pub async fn execute_batch(
     emit_stdout: bool,
 ) -> Result<(HashMap<String, JobResult>, Vec<String>, Vec<String>), String> {
     let scheduler = Arc::new(Scheduler::new(jobs, 2.0));
+    let result =
+        execute_with_scheduler(graph, audit, scheduler.clone(), use_tui, actor, emit_stdout)
+            .await?;
+    {
+        let st_map = scheduler.statuses.lock().unwrap();
+        let lg_map = scheduler.logs.lock().unwrap();
+        save_last_run(&st_map, &lg_map, None);
+    }
+    Ok(result)
+}
+
+pub(crate) async fn execute_with_scheduler(
+    graph: &ExecutionGraph,
+    audit: &AuditLogger,
+    scheduler: Arc<Scheduler>,
+    use_tui: bool,
+    actor: Actor,
+    emit_stdout: bool,
+) -> Result<(HashMap<String, JobResult>, Vec<String>, Vec<String>), String> {
     let observer = Arc::new(Mutex::new(WriteObserver::new()));
 
     // Spawn Ctrl+C / SIGTERM cancellation listener
@@ -355,7 +374,7 @@ pub async fn execute_batch(
     });
 
     let results = if use_tui {
-        tui::run_tui(graph, scheduler.clone(), observer.clone()).await?
+        tui::run_tui(graph, scheduler.clone(), observer.clone()).await
     } else {
         let on_output: Option<OutputCallback> = if emit_stdout {
             Some(Arc::new(|jid: &str, line: &str| {
@@ -375,16 +394,11 @@ pub async fn execute_batch(
         });
         scheduler
             .run(graph, on_output, None, Some(pre_hook), Some(post_hook))
-            .await?
+            .await
     };
 
     sig_handle.abort();
-
-    {
-        let st_map = scheduler.statuses.lock().unwrap();
-        let lg_map = scheduler.logs.lock().unwrap();
-        save_last_run(&st_map, &lg_map, None);
-    }
+    let results = results?;
 
     let obs_guard = observer.lock().unwrap();
     let mut audit_ids = Vec::new();

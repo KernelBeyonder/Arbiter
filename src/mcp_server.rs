@@ -1,12 +1,18 @@
 //! Non-interactive JSON MCP server front-end for Arbiter (JSON-RPC 2.0 over stdio).
 
-use std::io::{self, BufRead, Write};
+use crate::scheduler::Scheduler;
+use serde::Deserialize;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::task::{Id, JoinSet};
+use uuid::Uuid;
 
 use serde_json::{json, Value};
 
 use crate::audit::AuditLogger;
-use crate::cli::{execute_batch, load_last_run};
+use crate::cli::execute_with_scheduler;
 use crate::graph::{build_graph, format_plan, Actor, EdgeAction, EdgeKind, ExecutionGraph};
 use crate::policy::PolicyEngine;
 
@@ -85,7 +91,37 @@ pub fn plan_commands(commands: &[String], cwd: Option<&str>) -> Result<Value, St
     }))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Deserialize)]
+struct Decision {
+    pair: [String; 2],
+    action: EdgeAction,
+    #[serde(default)]
+    reason: String,
+    #[serde(default)]
+    permanent: bool,
+}
+
+#[derive(Deserialize)]
+struct BatchArgs {
+    commands: Vec<String>,
+    cwd: Option<String>,
+    audit_path: Option<String>,
+    global_profile_path: Option<String>,
+    jobs: Option<usize>,
+    timeout_secs: Option<u32>,
+    #[serde(default)]
+    background: bool,
+    #[serde(default)]
+    decisions: Vec<Decision>,
+}
+
+struct Batch {
+    graph: ExecutionGraph,
+    audit: AuditLogger,
+    decision_ids: Vec<String>,
+}
+
+// Keep the Rust entry point compatible. MCP callers always have agent authority.
 pub async fn run_batch(
     commands: &[String],
     decisions: Option<&[Value]>,
@@ -95,7 +131,39 @@ pub async fn run_batch(
     audit_path: Option<&str>,
     global_profile_path: Option<&str>,
 ) -> Value {
+    let decisions = match serde_json::from_value(json!(decisions.unwrap_or_default())) {
+        Ok(d) => d,
+        Err(e) => return json!({"ok":false,"error_code":"INVALID_DECISION","error":e.to_string()}),
+    };
+    let args = BatchArgs {
+        commands: commands.to_vec(),
+        decisions,
+        jobs,
+        cwd: cwd.map(String::from),
+        audit_path: audit_path.map(String::from),
+        global_profile_path: global_profile_path.map(String::from),
+        background: false,
+        timeout_secs: None,
+    };
+    match prepare(args) {
+        Ok(batch) => {
+            execute(
+                batch,
+                Arc::new(Scheduler::new(jobs, 2.0)),
+                Uuid::new_v4().to_string(),
+            )
+            .await
+        }
+        Err(error) => error,
+    }
+}
+
+fn prepare(args: BatchArgs) -> Result<Batch, Value> {
     let actor = Actor::Agent;
+    let cwd = args.cwd.as_deref();
+    let commands = &args.commands;
+    let global_profile_path = args.global_profile_path;
+    let audit_path = args.audit_path;
     let g_path = global_profile_path.map(PathBuf::from);
     let policy = PolicyEngine::new(cwd, g_path.as_deref(), None);
     let audit = AuditLogger::new(audit_path.map(PathBuf::from));
@@ -103,49 +171,25 @@ pub async fn run_batch(
     let mut graph = match build_graph(commands, cwd, None, actor, Some(&policy.config.resources)) {
         Ok(g) => g,
         Err(e) => {
-            return json!({
+            return Err(json!({
                 "ok": false,
                 "error_code": "BUILD_GRAPH_ERROR",
                 "error": e,
-            });
+            }));
         }
     };
     policy.apply_saved_rules(&mut graph);
 
     let mut decision_audit_ids = Vec::new();
-    for dec in decisions.unwrap_or(&[]) {
-        let pair_arr = dec.get("pair").and_then(|v| v.as_array());
-        let Some(pair) = pair_arr else {
-            return json!({
-                "ok": false,
-                "error_code": "INVALID_DECISION",
-                "error": "Each decision must provide pair=[cmdA, cmdB]",
-            });
-        };
-        if pair.len() != 2 {
-            return json!({
-                "ok": false,
-                "error_code": "INVALID_DECISION",
-                "error": "Each decision must provide pair=[cmdA, cmdB]",
-            });
-        }
-        let p0 = pair[0].as_str().unwrap_or("").to_string();
-        let p1 = pair[1].as_str().unwrap_or("").to_string();
-        let action_str = dec
-            .get("action")
-            .and_then(|v| v.as_str())
-            .unwrap_or("serial");
-        let action = if action_str == "parallel" {
-            EdgeAction::Parallel
-        } else {
-            EdgeAction::Serial
-        };
-        let reason = dec.get("reason").and_then(|v| v.as_str()).unwrap_or("");
-        let permanent = dec
-            .get("permanent")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-
+    for Decision {
+        pair: [p0, p1],
+        action,
+        reason,
+        permanent,
+    } in args.decisions
+    {
+        let action_str = action.as_str();
+        let reason = reason.as_str();
         let applied_edges = match policy.apply_decision(
             &mut graph,
             (&p0, &p1),
@@ -166,11 +210,11 @@ pub async fn run_batch(
                     permanent,
                     &format!("denied:{}", exc.code),
                 );
-                return json!({
+                return Err(json!({
                     "ok": false,
                     "error_code": exc.code,
                     "error": exc.message,
-                });
+                }));
             }
         };
 
@@ -201,13 +245,26 @@ pub async fn run_batch(
         decision_audit_ids.push(aid);
     }
 
+    Ok(Batch {
+        graph,
+        audit,
+        decision_ids: decision_audit_ids,
+    })
+}
+
+async fn execute(batch: Batch, scheduler: Arc<Scheduler>, run_id: String) -> Value {
+    let Batch {
+        graph,
+        audit,
+        decision_ids: mut decision_audit_ids,
+    } = batch;
     let (results, warnings, mut job_audit_ids) =
-        match execute_batch(&graph, &policy, &audit, jobs, false, actor, false).await {
+        match execute_with_scheduler(&graph, &audit, scheduler, false, Actor::Agent, false).await {
             Ok(r) => r,
             Err(e) => {
                 return json!({
                     "ok": false,
-                    "error_code": "EXECUTION_ERROR",
+                    "run_id":run_id,"error_code": "EXECUTION_ERROR",
                     "error": e,
                 });
             }
@@ -227,7 +284,7 @@ pub async fn run_batch(
                 "command": res.command,
                 "exit_code": res.exit_code,
                 "duration_s": rounded_dur,
-                "cancelled": res.cancelled,
+                "cancelled": res.cancelled, "error":res.error,
             }),
         );
         logs_map.insert(jid.clone(), json!(res.output));
@@ -236,7 +293,7 @@ pub async fn run_batch(
     decision_audit_ids.append(&mut job_audit_ids);
 
     json!({
-        "ok": true,
+        "ok": failed == 0, "run_id":run_id,
         "summary": {
             "total": graph.nodes.len(),
             "succeeded": succeeded,
@@ -247,19 +304,6 @@ pub async fn run_batch(
         "audit_ids": decision_audit_ids,
         "collision_warnings": warnings,
     })
-}
-
-pub fn get_status() -> Value {
-    let data = load_last_run(None);
-    json!({ "statuses": data.get("statuses").cloned().unwrap_or_else(|| json!({})) })
-}
-
-pub fn get_logs(job_id: &str) -> Value {
-    let data = load_last_run(None);
-    match data.get("logs").and_then(|l| l.get(job_id)) {
-        Some(lines) => json!({ "ok": true, "job_id": job_id, "lines": lines }),
-        None => json!({ "ok": false, "error": format!("Unknown job_id: {job_id}") }),
-    }
 }
 
 pub fn get_audit(limit: usize) -> Value {
@@ -275,7 +319,7 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "commands": { "type": "array", "items": { "type": "string" } },
+                    "commands": { "type": "array", "minItems":1, "items": { "type": "string" } },
                     "cwd": { "type": "string" }
                 },
                 "required": ["commands"]
@@ -287,9 +331,19 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "commands": { "type": "array", "items": { "type": "string" } },
-                    "decisions": { "type": "array", "items": { "type": "object" } },
-                    "jobs": { "type": "integer" },
+                    "commands": { "type": "array", "minItems":1, "items": { "type": "string" } },
+                    "decisions": { "type": "array", "items": {
+                        "type":"object", "required":["pair","action"],
+                        "properties":{
+                            "pair":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"string"}},
+                            "action":{"enum":["parallel","serial"]},
+                            "reason":{"type":"string","description":"Required by agent policy."},
+                            "permanent":{"type":"boolean","default":false}
+                        }
+                    } },
+                    "background": {"type":"boolean","default":false},
+                    "timeout_secs":{"type":"integer","minimum":1,"maximum":u32::MAX,"description":"Time limit per command, starting at execution."},
+                    "jobs": { "type": "integer","minimum":1 },
                     "cwd": { "type": "string" },
                     "audit_path": { "type": "string" },
                     "global_profile_path": { "type": "string" }
@@ -299,17 +353,22 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "get_status",
-            "description": "Return status of jobs from the latest run.",
-            "inputSchema": { "type": "object", "properties": {} }
+            "description": "Return live or completed job statuses. Defaults to the latest run.",
+            "inputSchema": { "type": "object", "properties": {"run_id":{"type":"string"}} }
         },
         {
             "name": "get_logs",
             "description": "Return buffered stdout/stderr lines for a given job_id.",
             "inputSchema": {
                 "type": "object",
-                "properties": { "job_id": { "type": "string" } },
+                "properties": { "run_id":{"type":"string"}, "job_id": { "type": "string" } },
                 "required": ["job_id"]
             }
+        },
+        {
+            "name":"cancel_run",
+            "description":"Request cancellation of queued and running jobs.",
+            "inputSchema":{"type":"object","properties":{"run_id":{"type":"string"}},"required":["run_id"]}
         },
         {
             "name": "get_audit",
@@ -322,148 +381,249 @@ fn tool_definitions() -> Value {
     ])
 }
 
-async fn handle_tool_call(name: &str, args: &Value) -> Result<Value, String> {
-    match name {
-        "plan_commands" => {
-            let cmds: Vec<String> = args
-                .get("commands")
-                .and_then(|v| v.as_array())
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|x| x.as_str().map(String::from))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let cwd = args.get("cwd").and_then(|v| v.as_str());
-            plan_commands(&cmds, cwd)
+// The stdio loop owns the registry in submission order. Only the scheduler's
+// live snapshots are shared with worker tasks.
+struct Run {
+    id: String,
+    request: Value,
+    background: bool,
+    scheduler: Arc<Scheduler>,
+    task: Option<Id>,
+    outcome: Option<Value>,
+}
+
+#[derive(Default)]
+struct Server {
+    runs: Vec<Run>,
+    tasks: JoinSet<Value>,
+}
+
+fn error(id: &Value, code: i32, message: impl AsRef<str>) -> Value {
+    json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message.as_ref()}})
+}
+
+fn tool_response(id: &Value, data: Value) -> Value {
+    json!({"jsonrpc":"2.0","id":id,"result":{
+        "isError":data["ok"] == false,
+        "content":[{"type":"text","text":data.to_string()}],
+        "structuredContent":data
+    }})
+}
+
+impl Server {
+    fn call(&mut self, id: &Value, params: &Value) -> Option<Value> {
+        let invalid = |msg: &str| Some(error(id, -32602, msg));
+        let Some(name) = params["name"].as_str() else {
+            return invalid("Missing tool name");
+        };
+        let args = params
+            .get("arguments")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        if !args.is_object() {
+            return invalid("Expected arguments object");
         }
-        "run_batch" => {
-            let cmds: Vec<String> = args
-                .get("commands")
-                .and_then(|v| v.as_array())
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|x| x.as_str().map(String::from))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let decisions = args.get("decisions").and_then(|v| v.as_array()).cloned();
-            let jobs = args
-                .get("jobs")
-                .and_then(|v| v.as_u64())
-                .map(|n| n as usize);
-            let cwd = args.get("cwd").and_then(|v| v.as_str());
-            let audit_path = args.get("audit_path").and_then(|v| v.as_str());
-            let global_profile_path = args.get("global_profile_path").and_then(|v| v.as_str());
-            Ok(run_batch(
-                &cmds,
-                decisions.as_deref(),
-                Actor::Agent,
-                jobs,
-                cwd,
-                audit_path,
-                global_profile_path,
-            )
-            .await)
+        let result = match name {
+            "run_batch" | "plan_commands" => {
+                let args: BatchArgs = match serde_json::from_value(args) {
+                    Ok(a) => a,
+                    Err(e) => return invalid(&e.to_string()),
+                };
+                if args.commands.is_empty()
+                    || args
+                        .jobs
+                        .is_some_and(|n| n == 0 || n > tokio::sync::Semaphore::MAX_PERMITS)
+                    || args.timeout_secs == Some(0)
+                {
+                    return invalid("Expected nonempty commands and positive jobs and timeout_secs within range");
+                }
+                if name == "plan_commands" {
+                    plan_commands(&args.commands, args.cwd.as_deref()).unwrap_or_else(
+                        |e| json!({"ok":false,"error_code":"BUILD_GRAPH_ERROR","error":e}),
+                    )
+                } else {
+                    let background = args.background;
+                    let mut scheduler = Scheduler::new(args.jobs, 0.5);
+                    scheduler.command_timeout =
+                        args.timeout_secs.map(|s| Duration::from_secs(s.into()));
+                    let batch = match prepare(args) {
+                        Ok(b) => b,
+                        Err(e) => return Some(tool_response(id, e)),
+                    };
+                    scheduler.initialize_jobs(&batch.graph.nodes);
+                    let scheduler = Arc::new(scheduler);
+                    let run_id = Uuid::new_v4().to_string();
+                    let task = self
+                        .tasks
+                        .spawn(execute(batch, scheduler.clone(), run_id.clone()));
+                    self.runs.push(Run {
+                        id: run_id.clone(),
+                        request: id.clone(),
+                        background,
+                        scheduler,
+                        task: Some(task.id()),
+                        outcome: None,
+                    });
+                    if !background {
+                        return None;
+                    }
+                    json!({"ok":true,"run_id":run_id})
+                }
+            }
+            "get_status" | "get_logs" | "cancel_run" => {
+                let run = match args.get("run_id") {
+                    Some(Value::String(key)) if !key.is_empty() => {
+                        self.runs.iter().find(|r| r.id == *key)
+                    }
+                    None if name != "cancel_run" => self.runs.last(),
+                    _ => return invalid("Expected run_id string"),
+                };
+                let job = args["job_id"].as_str().filter(|s| !s.is_empty());
+                if name == "get_logs" && job.is_none() {
+                    return invalid("Expected job_id string");
+                }
+                let Some(run) = run else {
+                    if name == "get_status" && args.get("run_id").is_none() {
+                        return Some(tool_response(id, json!({"statuses":{}})));
+                    }
+                    return Some(tool_response(
+                        id,
+                        json!({"ok":false,"error":"Unknown run_id"}),
+                    ));
+                };
+                match name {
+                    "get_status" => {
+                        let statuses = run.scheduler.statuses.lock().unwrap();
+                        json!({"run_id":run.id,"statuses":*statuses,"finished":run.task.is_none(),"outcome":run.outcome})
+                    }
+                    "get_logs" => {
+                        let job = job.unwrap();
+                        let logs = run.scheduler.logs.lock().unwrap();
+                        match logs.get(job) {
+                            Some(lines) => {
+                                json!({"ok":true,"run_id":run.id,"job_id":job,"lines":lines})
+                            }
+                            None => json!({"ok":false,"error":format!("Unknown job_id: {job}")}),
+                        }
+                    }
+                    _ => {
+                        if run.task.is_some() {
+                            run.scheduler.cancel_all()
+                        }
+                        json!({"ok":true,"run_id":run.id,"cancellation_requested":run.task.is_some()})
+                    }
+                }
+            }
+            "get_audit" => {
+                let limit = match args.get("limit") {
+                    None => 50,
+                    Some(v) => match v.as_u64() {
+                        Some(n) => n as usize,
+                        None => return invalid("Expected nonnegative integer limit"),
+                    },
+                };
+                get_audit(limit)
+            }
+            _ => return Some(error(id, -32601, format!("Unknown tool: {name}"))),
+        };
+        Some(tool_response(id, result))
+    }
+
+    fn dispatch(&mut self, line: &str) -> Option<Value> {
+        let req: Value = match serde_json::from_str(line) {
+            Ok(v) => v,
+            Err(e) => return Some(error(&Value::Null, -32700, e.to_string())),
+        };
+        let id = &req["id"];
+        let params = &req["params"];
+        if req["jsonrpc"] != "2.0"
+            || !req["method"].is_string()
+            || !(id.is_null() || id.is_string() || id.is_number())
+        {
+            return Some(error(&Value::Null, -32600, "Invalid Request"));
         }
-        "get_status" => Ok(get_status()),
-        "get_logs" => {
-            let jid = args.get("job_id").and_then(|v| v.as_str()).unwrap_or("");
-            Ok(get_logs(jid))
+        let method = req["method"].as_str().unwrap();
+        if req.get("id").is_none() {
+            if method == "notifications/cancelled" {
+                if let Some(request) = params.get("requestId") {
+                    if let Some(run) = self
+                        .runs
+                        .iter()
+                        .rev()
+                        .find(|r| r.task.is_some() && r.request == *request)
+                    {
+                        run.scheduler.cancel_all();
+                    }
+                }
+            }
+            // Includes notifications/initialized.
+            return None;
         }
-        "get_audit" => {
-            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(50) as usize;
-            Ok(get_audit(limit))
+        if req.get("params").is_some() && !params.is_object() {
+            return Some(error(id, -32602, "Expected params object"));
         }
-        _ => Err(format!("Unknown tool: {name}")),
+        let result = match method {
+            "initialize" => {
+                json!({"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"arbiter","version":env!("CARGO_PKG_VERSION")}})
+            }
+            "ping" => json!({}),
+            "tools/list" => json!({"tools":tool_definitions()}),
+            "tools/call" => return self.call(id, params),
+            _ => return Some(error(id, -32601, format!("Method not found: {method}"))),
+        };
+        Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
+    }
+
+    fn finish(&mut self, joined: Result<(Id, Value), tokio::task::JoinError>) -> Option<Value> {
+        let (task, mut data) =
+            joined.unwrap_or_else(|e| (e.id(), json!({"ok":false,"error":e.to_string()})));
+        let run = self.runs.iter_mut().find(|r| r.task == Some(task))?;
+        run.task = None;
+        data["run_id"] = json!(run.id);
+        let response = (!run.background).then(|| tool_response(&run.request, data.clone()));
+        // Logs remain available through the scheduler, without storing a second copy.
+        data.as_object_mut().unwrap().remove("logs");
+        run.outcome = Some(data);
+        response
     }
 }
 
 pub async fn run_mcp_stdio() {
-    let stdin = io::stdin();
-    let mut stdout = io::stdout();
-
-    for line in stdin.lock().lines().map_while(Result::ok) {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let req = match serde_json::from_str::<Value>(trimmed) {
-            Ok(v) => v,
-            Err(e) => {
-                let err_resp = json!({
-                    "jsonrpc": "2.0",
-                    "id": Value::Null,
-                    "error": { "code": -32700, "message": format!("Parse error: {e}") }
-                });
-                if let Ok(out) = serde_json::to_string(&err_resp) {
-                    let _ = writeln!(stdout, "{out}");
-                    let _ = stdout.flush();
-                }
-                continue;
-            }
-        };
-
-        let id = req.get("id").cloned();
-        let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
-
-        // Notifications have no id and expect no response
-        let Some(req_id) = id else {
-            continue;
-        };
-
-        let resp = match method {
-            "initialize" => json!({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": {
-                    "protocolVersion": "2024-11-05",
-                    "capabilities": { "tools": {} },
-                    "serverInfo": { "name": "arbiter", "version": env!("CARGO_PKG_VERSION") }
-                }
-            }),
-            "ping" => json!({ "jsonrpc": "2.0", "id": req_id, "result": {} }),
-            "tools/list" => json!({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": { "tools": tool_definitions() }
-            }),
-            "tools/call" => {
-                let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
-                let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                let args = params
-                    .get("arguments")
-                    .cloned()
-                    .unwrap_or_else(|| json!({}));
-                match handle_tool_call(tool_name, &args).await {
-                    Ok(val) => json!({
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "result": {
-                            "content": [{
-                                "type": "text",
-                                "text": serde_json::to_string(&val).unwrap_or_default()
-                            }],
-                            "structuredContent": val
+    let mut lines = BufReader::new(tokio::io::stdin()).lines();
+    let mut stdout = tokio::io::stdout();
+    let mut server = Server::default();
+    let mut eof = false;
+    while !eof || !server.tasks.is_empty() {
+        let response = tokio::select! {
+            line = lines.next_line(), if !eof => match line {
+                Ok(Some(line)) => server.dispatch(&line),
+                _ => {
+                    eof = true;
+                    for run in &server.runs {
+                        if run.background && run.task.is_some() {
+                            run.scheduler.cancel_all();
                         }
-                    }),
-                    Err(err) => json!({
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "error": { "code": -32601, "message": err }
-                    }),
+                    }
+                    continue
                 }
+            },
+            Some(joined) = server.tasks.join_next_with_id(), if !server.tasks.is_empty() => {
+                server.finish(joined)
             }
-            _ => json!({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "error": { "code": -32601, "message": format!("Method not found: {method}") }
-            }),
         };
-
-        if let Ok(out) = serde_json::to_string(&resp) {
-            let _ = writeln!(stdout, "{out}");
-            let _ = stdout.flush();
+        if let Some(response) = response {
+            if stdout
+                .write_all(format!("{response}\n").as_bytes())
+                .await
+                .is_err()
+                || stdout.flush().await.is_err()
+            {
+                for run in &server.runs {
+                    run.scheduler.cancel_all()
+                }
+                while server.tasks.join_next().await.is_some() {}
+                break;
+            }
         }
     }
 }
