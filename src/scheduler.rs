@@ -411,7 +411,66 @@ async fn run_pty_with_timeout(
     }
 }
 
+/// Shared by the schedulers of one MCP connection. Only live claims are stored.
+#[derive(Default)]
+pub(crate) struct SessionResources {
+    owners: Mutex<HashMap<String, (uuid::Uuid, usize)>>,
+    released: Notify,
+}
+
+pub(crate) struct RunResources {
+    pub session: Arc<SessionResources>,
+    pub id: uuid::Uuid,
+    pub critical: BTreeSet<String>,
+}
+
+struct Claim<'a> {
+    session: &'a SessionResources,
+    keys: &'a [String],
+}
+
+impl RunResources {
+    // Claim all keys atomically. Same-run jobs still follow the graph and
+    // local semaphores, including parallel pairs approved by saved policy.
+    fn try_claim<'a>(&'a self, keys: &'a [String]) -> Option<Claim<'a>> {
+        let mut owners = self.session.owners.lock().unwrap();
+        if keys
+            .iter()
+            .any(|key| owners.get(key).is_some_and(|(id, _)| *id != self.id))
+        {
+            return None;
+        }
+        for key in keys {
+            owners.entry(key.clone()).or_insert((self.id, 0)).1 += 1;
+        }
+        Some(Claim {
+            session: &self.session,
+            keys,
+        })
+    }
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        let mut owners = self.session.owners.lock().unwrap();
+        let mut released = false;
+        for key in self.keys {
+            let (_, count) = owners.get_mut(key).unwrap();
+            *count -= 1;
+            if *count == 0 {
+                owners.remove(key);
+                released = true;
+            }
+        }
+        drop(owners);
+        if released {
+            self.session.released.notify_waiters();
+        }
+    }
+}
+
 pub struct Scheduler {
+    pub(crate) run_resources: Option<Arc<RunResources>>,
     pub max_jobs: usize,
     pub kill_timeout: f64,
     pub command_timeout: Option<Duration>,
@@ -430,6 +489,7 @@ impl Scheduler {
             max_jobs: max_jobs.unwrap_or(default_jobs).max(1),
             kill_timeout,
             command_timeout: None,
+            run_resources: None,
             statuses: Arc::new(Mutex::new(HashMap::new())),
             logs: Arc::new(Mutex::new(HashMap::new())),
             cancel_flag: Arc::new(AtomicBool::new(false)),
@@ -534,6 +594,16 @@ impl Scheduler {
             let cancel_notify = self.cancel_notify.clone();
             let kill_timeout = self.kill_timeout;
             let timeout = self.command_timeout;
+            let run = self.run_resources.clone();
+            let critical: Vec<_> = run
+                .as_ref()
+                .map(|r| {
+                    node.serializes_on
+                        .intersection(&r.critical)
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
 
             handles.spawn(async move {
                 let update_status = |state: Option<&str>,
@@ -573,9 +643,30 @@ impl Scheduler {
                     }
                 }
 
-                let Some(_permits) =
-                    acquire_permits(&needed_sems, &global_sem, &cancel_flag, &cancel_notify).await
-                else {
+                // Never hold local capacity while waiting for a different run.
+                // Register before testing ownership so a release cannot be lost.
+                let acquired = loop {
+                    let Some(permits) =
+                        acquire_permits(&needed_sems, &global_sem, &cancel_flag, &cancel_notify)
+                            .await
+                    else {
+                        break None;
+                    };
+                    let Some(run) = run.as_ref().filter(|_| !critical.is_empty()) else {
+                        break Some((permits, None));
+                    };
+                    let released = run.session.released.notified();
+                    if let Some(claim) = run.try_claim(&critical) {
+                        break Some((permits, Some(claim)));
+                    }
+                    drop(permits);
+                    update_status(Some("waiting"), None, None, None);
+                    tokio::select! {
+                        _ = wait_for_flag(&cancel_flag, &cancel_notify) => break None,
+                        _ = released => {}
+                    }
+                };
+                let Some((_permits, _claim)) = acquired else {
                     let res = cancelled_result(&node);
                     update_status(Some("cancelled"), None, None, Some(res.exit_code));
                     self_done.0.store(true, Ordering::SeqCst);

@@ -371,3 +371,102 @@ async fn foreground_request_accepts_cancellation_notification() {
         true
     );
 }
+
+impl Client {
+    async fn start_job(&mut self, command: &str) -> String {
+        let reply = self
+            .call(
+                "run_batch",
+                json!({"commands":[command],"background":true,"timeout_secs":10}),
+            )
+            .await;
+        reply["result"]["structuredContent"]["run_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    async fn job(&mut self, id: &str, jid: &str) -> Value {
+        let mut reply = self.call("get_status", json!({"run_id":id})).await;
+        reply["result"]["structuredContent"]["statuses"][jid].take()
+    }
+
+    async fn wait_job(&mut self, id: &str, jid: &str, state: &str) -> Value {
+        tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                let job = self.job(id, jid).await;
+                if job["state"] == state && (state != "running" || job["pid"].is_number()) {
+                    return job;
+                }
+                assert!(job["exit_code"].is_null(), "expected {state}, got {job}");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn critical_resource_is_exclusive_across_mcp_runs() {
+    let mut c = Client::new();
+    let owner = c.start_job("sleep 8 --resources=dpkg").await;
+    c.wait_job(&owner, "j1", "running").await;
+    let queued = c.start_job("echo queued --resources=apt-lists,dpkg").await;
+    assert!(c.wait_job(&queued, "j1", "waiting").await["pid"].is_null());
+    let independent = c
+        .call(
+            "run_batch",
+            json!({"commands":["echo independent --resources=apt-lists"]}),
+        )
+        .await;
+    assert_eq!(
+        independent["result"]["structuredContent"]["logs"]["j1"][0],
+        "independent"
+    );
+    c.call("cancel_run", json!({"run_id":queued})).await;
+    assert!(c.wait_job(&queued, "j1", "cancelled").await["pid"].is_null());
+    assert_eq!(c.job(&owner, "j1").await["state"], "running");
+
+    let next = c.start_job("echo next --resources=dpkg").await;
+    c.wait_job(&next, "j1", "waiting").await;
+    c.call("cancel_run", json!({"run_id":owner})).await;
+    c.wait_job(&next, "j1", "done").await;
+    assert_eq!(c.job(&owner, "j1").await["state"], "cancelled");
+}
+
+#[tokio::test]
+async fn saved_parallel_pair_keeps_custom_critical_resource_until_both_exit() {
+    let mut c = Client::new();
+    std::fs::write(
+        c._dir.path().join("async.toml"),
+        r#"
+[resources.device]
+critical = true
+mode = "serial"
+
+[[allow]]
+pair = ["sleep 8 --resources=device", "echo allowed --resources=device"]
+decided_by = "human"
+"#,
+    )
+    .unwrap();
+    let reply = c
+        .call(
+            "run_batch",
+            json!({
+                "commands":["sleep 8 --resources=device", "echo allowed --resources=device"],
+                "background":true, "jobs":2
+            }),
+        )
+        .await;
+    let owner = reply["result"]["structuredContent"]["run_id"]
+        .as_str()
+        .unwrap();
+    c.wait_job(owner, "j1", "running").await;
+    c.wait_job(owner, "j2", "done").await;
+    let other = c.start_job("echo outside --resources=device").await;
+    c.wait_job(&other, "j1", "waiting").await;
+    c.call("cancel_run", json!({"run_id":owner})).await;
+    c.wait_job(&other, "j1", "done").await;
+}
