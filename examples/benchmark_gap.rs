@@ -111,14 +111,10 @@ async fn main() {
         * 1000.0;
     println!("\n  Gap de transição j1 (apt update) -> j2 (apt upgrade): {gap_ms:.2} ms");
 
-    println!("\n=== 3. Baseline sequencial (1 por vez, estilo shell tradicional) ===");
+    println!("\n=== 3. Arbiter sequencial (1 tarefa por vez) ===");
     let t0_seq = Instant::now();
     let seq_sched = Scheduler::new(Some(1), 2.0);
-    let seq_graph = build_graph(&commands, Some(&cwd), Some(&env), Actor::Human, None).unwrap();
-    let seq_results = seq_sched
-        .run(&seq_graph, None, None, None, None)
-        .await
-        .unwrap();
+    let seq_results = seq_sched.run(&graph, None, None, None, None).await.unwrap();
     let total_seq = t0_seq.elapsed().as_secs_f64();
     render_timeline(t0_seq, &seq_results);
 

@@ -7,21 +7,9 @@ use arbiter::graph::bench::{
 };
 use arbiter::graph::{build_graph, Actor, Edge, EdgeAction, EdgeKind, ExecutionGraph};
 use clap::Parser;
-use std::{collections::BTreeMap, num::NonZeroUsize, process::Command, time::Instant};
-
-#[derive(Parser)]
-struct Args {
-    #[arg(long, hide = true)]
-    bench: bool,
-    #[arg(long, default_value = "6")]
-    repeat: NonZeroUsize,
-    /// Increase only with enough free memory for the full graph.
-    #[arg(long, default_value_t = 1000, value_parser = clap::value_parser!(u32).range(2..=2000))]
-    jobs: u32,
-    #[arg(long, hide = true)]
-    worker: Option<usize>,
-}
-
+mod support;
+use std::time::Instant;
+use support::{field, kib, Args, Case};
 const CASES: &[(&str, &str)] = &[
     ("precedence", "known"),
     ("precedence", "production"),
@@ -37,24 +25,10 @@ const CASES: &[(&str, &str)] = &[
 ];
 const RULE: &str = "cargo build → cargo test";
 
-fn kib(file: &str, key: &str) -> Option<usize> {
-    std::fs::read_to_string(file)
-        .ok()?
-        .lines()
-        .find_map(|line| line.strip_prefix(key))?
-        .split_whitespace()
-        .next()?
-        .parse()
-        .ok()
-}
 fn rss() -> Option<usize> {
     kib("/proc/self/smaps_rollup", "Rss:").or_else(|| kib("/proc/self/status", "VmRSS:"))
 }
-fn field(n: Option<usize>) -> String {
-    n.map(|x| x.to_string()).unwrap_or_default()
-}
-
-fn sample(n: usize, case: &str, method: &str) {
+fn sample((case, n, method): Case) {
     let keys = match case {
         "precedence" => vec![],
         "resource" | "cargo-shared" => vec!["shared".to_owned()],
@@ -95,7 +69,7 @@ fn sample(n: usize, case: &str, method: &str) {
             match_dst: |p| p.primary_bin == "true",
         });
     }
-    let env = BTreeMap::from([("PATH".to_owned(), "/usr/bin:/bin".to_owned())]);
+    let env = support::environment();
     let count = n * (n - 1) / 2;
     let before = rss();
     let start = Instant::now();
@@ -142,7 +116,7 @@ fn sample(n: usize, case: &str, method: &str) {
     };
     let total = start.elapsed();
     let live = rss();
-    let peak = kib("/proc/self/status", "VmHWM:");
+    let peak = support::peak();
     let growth = live.zip(before).map(|(a, b)| a.saturating_sub(b));
     // Check order, metadata and the exact edge count after both measurements.
     assert_eq!(graph.node_map.len(), n);
@@ -174,52 +148,31 @@ fn sample(n: usize, case: &str, method: &str) {
         }
     }
     println!(
-        "{case},{method},{n},{count},{},{},{},{},{},{},{},{}",
+        "{count},{peak},{},{},{},{},{},{},{}",
         std::mem::size_of::<Edge>(),
         graph.edges.capacity(),
         edge_time.map(|t| t.to_string()).unwrap_or_default(),
         total.as_nanos(),
         field(before),
         field(live),
-        field(growth),
-        field(peak)
+        field(growth)
     );
 }
-
 fn main() {
     let args = Args::parse();
-    if let Some(id) = args.worker {
-        let (case, method) = CASES[id];
-        sample(args.jobs as usize, case, method);
-        return;
-    }
-    let exe = std::env::current_exe().unwrap();
-    println!("trial,case,method,jobs,edges,edge_size,capacity,edge_ns,total_ns,before_kib,live_kib,growth_kib,peak_kib");
-    for trial in 0..args.repeat.get() {
-        // Rotate each case independently so every method runs first equally often.
-        let mut start = 0;
-        for group in CASES.chunk_by(|a, b| a.0 == b.0) {
-            for pos in 0..group.len() {
-                let id = start + (pos + trial) % group.len();
-                let out = Command::new(&exe)
-                    .args([
-                        "--jobs",
-                        &args.jobs.to_string(),
-                        "--worker",
-                        &id.to_string(),
-                    ])
-                    .output()
-                    .unwrap();
-                assert!(
-                    out.status.success(),
-                    "{:?} failed: {} {}",
-                    CASES[id],
-                    out.status,
-                    String::from_utf8_lossy(&out.stderr)
-                );
-                print!("{},{}", trial + 1, String::from_utf8(out.stdout).unwrap());
-            }
-            start += group.len();
-        }
-    }
+    let n = args.jobs.unwrap_or(1000);
+    assert!(
+        (2..=2000).contains(&n),
+        "dense graphs require 2..=2000 jobs"
+    );
+    let cases: Vec<_> = CASES
+        .iter()
+        .map(|&(case, method)| (case, n, method))
+        .collect();
+    support::run(
+        args,
+        &cases,
+        "edge_size,capacity,edge_ns,total_ns,before_kib,live_kib,growth_kib",
+        sample,
+    );
 }

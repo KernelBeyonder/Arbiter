@@ -75,6 +75,16 @@ PLAN · 4 commands · 3 simultaneous, 1 waiting
 
 ## Benchmarks internos de planejamento
 
+O [guia de desempenho](tools/performance/README.md) mostra como registrar uma linha de base, comparar revisões e coletar perfis de CPU e alocações. Todos os alvos usam processos isolados e registram cenário, número de tarefas, repetição, método, arestas e pico de memória. Os tempos usam nanossegundos.
+
+### Execução e relatórios
+
+O [benchmark de execução](benches/runtime.rs) mede o escalonador com 16 comandos `true` e quatro vagas, a montagem do JSON das arestas para auditoria e a serialização do grafo para MCP. Cada operação tem sua própria medição. A preparação do grafo fica fora desses tempos.
+
+```bash
+cargo bench --locked --features bench-internals --bench runtime -- --repeat 4 > runtime.csv
+```
+
 ### Construção do grafo
 
 O planejador indexa os comandos por recurso e separa leituras, escritas e recursos que exigem serialização. Cada conflito guarda o destino e o identificador do recurso. Para cada regra de precedência, o planejador procura as origens e só avalia destinos depois da primeira origem encontrada. A mesclagem percorre os pares na ordem de envio e dá prioridade à primeira regra de precedência aplicável. Só as exclusões restantes recebem uma cópia dos nomes dos recursos.
@@ -105,7 +115,7 @@ O [benchmark do grafo](benches/graph_planning.rs) mede o custo de cada etapa do 
 cargo bench --bench graph_planning -- --repeat 3 > graph.csv
 ```
 
-O CSV contém uma linha por cenário e repetição, com tempos em microssegundos e pico de memória em KiB no Linux. A formatação do plano inclui uma nova ordenação topológica. A coluna `audit_scan_us` mede apenas a busca das arestas de cada comando.
+O CSV contém uma linha por cenário e repetição, com tempos em nanossegundos e pico de memória em KiB no Linux. A formatação do plano inclui uma nova ordenação topológica. A coluna `audit_scan_ns` mede apenas a busca das arestas de cada comando.
 
 ## Instalação (desenvolvimento, a partir do código-fonte)
 
