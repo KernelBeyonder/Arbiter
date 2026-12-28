@@ -164,7 +164,7 @@ Ferramentas expostas (JSON não-interativo):
 
 O MCP sempre planeja e executa como agente. O servidor ignora qualquer `actor` enviado pelo cliente. Falhas de política e execução retornam `isError: true` com detalhes em `structuredContent`.
 
-Os estados e logs ficam em memória durante a sessão MCP. Sem `run_id`, as consultas usam o último lote aceito, mesmo que outro termine depois. Cada lote tem seu próprio escalonador. Agrupe no mesmo lote os comandos que precisam de arbitragem entre si. Ao fechar a entrada padrão, o servidor cancela os lotes em segundo plano.
+Os estados e logs ficam em memória durante a sessão MCP. Sem `run_id`, as consultas usam o último lote aceito, mesmo que outro termine depois. Na mesma sessão MCP, jobs de lotes diferentes aguardam sua vez quando compartilham um recurso crítico serial, como `dpkg` ou `apt-lists`. Isso também vale para recursos definidos com `critical = true` e `mode = "serial"` nos perfis dos lotes. Uma permissão de paralelismo salva para um par não se estende a outros lotes. O cancelamento e o limite de jobs continuam independentes por lote. Agrupe no mesmo lote os comandos que dependem de precedência ou de outros conflitos de leitura e escrita. Processos MCP distintos não compartilham essa coordenação. Ao fechar a entrada padrão, o servidor cancela os lotes em segundo plano.
 
 ### Trecho pronto para `AGENTS.md` / `CLAUDE.md`
 

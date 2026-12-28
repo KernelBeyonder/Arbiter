@@ -1,7 +1,9 @@
 //! Non-interactive JSON MCP server front-end for Arbiter (JSON-RPC 2.0 over stdio).
 
-use crate::scheduler::Scheduler;
+use crate::resources::ResourceMode;
+use crate::scheduler::{RunResources, Scheduler, SessionResources};
 use serde::Deserialize;
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -116,6 +118,7 @@ struct BatchArgs {
 }
 
 struct Batch {
+    critical: BTreeSet<String>,
     graph: ExecutionGraph,
     audit: AuditLogger,
     decision_ids: Vec<String>,
@@ -245,7 +248,21 @@ fn prepare(args: BatchArgs) -> Result<Batch, Value> {
         decision_audit_ids.push(aid);
     }
 
+    let critical = graph
+        .nodes
+        .iter()
+        .flat_map(|node| &node.serializes_on)
+        .filter(|key| {
+            policy
+                .config
+                .resources
+                .get(*key)
+                .is_some_and(|spec| spec.critical && spec.mode == ResourceMode::Serial)
+        })
+        .cloned()
+        .collect();
     Ok(Batch {
+        critical,
         graph,
         audit,
         decision_ids: decision_audit_ids,
@@ -257,6 +274,7 @@ async fn execute(batch: Batch, scheduler: Arc<Scheduler>, run_id: String) -> Val
         graph,
         audit,
         decision_ids: mut decision_audit_ids,
+        ..
     } = batch;
     let (results, warnings, mut job_audit_ids) =
         match execute_with_scheduler(&graph, &audit, scheduler, false, Actor::Agent, false).await {
@@ -394,6 +412,7 @@ struct Run {
 
 #[derive(Default)]
 struct Server {
+    resources: Arc<SessionResources>,
     runs: Vec<Run>,
     tasks: JoinSet<Value>,
 }
@@ -446,13 +465,19 @@ impl Server {
                     let mut scheduler = Scheduler::new(args.jobs, 0.5);
                     scheduler.command_timeout =
                         args.timeout_secs.map(|s| Duration::from_secs(s.into()));
-                    let batch = match prepare(args) {
+                    let mut batch = match prepare(args) {
                         Ok(b) => b,
                         Err(e) => return Some(tool_response(id, e)),
                     };
+                    let run_uuid = Uuid::new_v4();
+                    scheduler.run_resources = Some(Arc::new(RunResources {
+                        session: self.resources.clone(),
+                        id: run_uuid,
+                        critical: std::mem::take(&mut batch.critical),
+                    }));
                     scheduler.initialize_jobs(&batch.graph.nodes);
                     let scheduler = Arc::new(scheduler);
-                    let run_id = Uuid::new_v4().to_string();
+                    let run_id = run_uuid.to_string();
                     let task = self
                         .tasks
                         .spawn(execute(batch, scheduler.clone(), run_id.clone()));
