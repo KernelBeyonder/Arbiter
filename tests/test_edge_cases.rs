@@ -286,16 +286,19 @@ fn test_arbiter_cli_and_mcp_binaries_end_to_end() {
     let stdout_str = String::from_utf8(out.stdout).unwrap();
     let lines: Vec<&str> = stdout_str.lines().collect();
     assert_eq!(lines.len(), 3);
-    for line in &lines {
-        let parsed: Value = serde_json::from_str(line)
-            .unwrap_or_else(|e| panic!("Non-JSON line on MCP stdout: {line:?} ({e})"));
-        assert_eq!(parsed["jsonrpc"], "2.0");
-    }
-    let parsed_init: Value = serde_json::from_str(lines[0]).unwrap();
-    assert_eq!(parsed_init["id"], 1);
-    let parsed_batch: Value = serde_json::from_str(lines[1]).unwrap();
-    assert_eq!(parsed_batch["id"], 2);
-    assert_eq!(parsed_batch["result"]["structuredContent"]["ok"], true);
-    let parsed_err: Value = serde_json::from_str(lines[2]).unwrap();
-    assert_eq!(parsed_err["error"]["code"], -32700);
+    // A parse error may arrive before the outstanding batch completes.
+    let responses: Vec<Value> = lines
+        .iter()
+        .map(|line| {
+            let parsed: Value = serde_json::from_str(line)
+                .unwrap_or_else(|e| panic!("Non-JSON line on MCP stdout: {line:?} ({e})"));
+            assert_eq!(parsed["jsonrpc"], "2.0");
+            parsed
+        })
+        .collect();
+    assert_eq!(responses[0]["id"], 1);
+    let batch = responses.iter().find(|r| r["id"] == 2).unwrap();
+    assert_eq!(batch["result"]["structuredContent"]["ok"], true);
+    let error = responses.iter().find(|r| r["id"].is_null()).unwrap();
+    assert_eq!(error["error"]["code"], -32700);
 }

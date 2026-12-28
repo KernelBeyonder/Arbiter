@@ -187,3 +187,187 @@ async fn test_mcp_plan_and_run_batch() {
     let records = AuditLogger::new(Some(audit_path)).read_records(50);
     assert!(records.len() >= 3);
 }
+
+use serde_json::Value;
+use std::process::Stdio;
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdout, Command};
+
+struct Client {
+    child: Child,
+    responses: tokio::io::Lines<BufReader<ChildStdout>>,
+    _dir: TempDir,
+}
+
+impl Client {
+    fn new() -> Self {
+        let dir = TempDir::new().unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_arbiter-mcp"))
+            .current_dir(dir.path())
+            .env("XDG_STATE_HOME", dir.path())
+            .env("XDG_CONFIG_HOME", dir.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let responses = BufReader::new(child.stdout.take().unwrap()).lines();
+        Self {
+            child,
+            responses,
+            _dir: dir,
+        }
+    }
+    async fn send(&mut self, msg: Value) {
+        self.child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(format!("{msg}\n").as_bytes())
+            .await
+            .unwrap();
+    }
+    async fn read(&mut self) -> Value {
+        let line = tokio::time::timeout(Duration::from_secs(6), self.responses.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+    async fn call(&mut self, name: &str, args: Value) -> Value {
+        self.send(json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}})).await;
+        let response = self.read().await;
+        assert_eq!(response["id"], 1, "{response}");
+        response
+    }
+}
+
+#[tokio::test]
+async fn mcp_forces_agent_and_distinguishes_protocol_errors() {
+    let mut c = Client::new();
+    c.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
+        .await;
+    let plan = c.call("plan_commands", json!({"commands":["true"]})).await;
+    assert_eq!(
+        plan["result"]["structuredContent"]["graph"]["nodes"][0]["actor"],
+        "agent"
+    );
+    for (permanent, code) in [(false, "CRITICAL_RESOURCE_LOCKED"), (true, "POLICY_DENIED")] {
+        let response=c.call("run_batch",json!({"actor":"human","commands":["echo a --resources=dpkg","echo b --resources=dpkg"],"decisions":[{"pair":["j1","j2"],"action":"parallel","reason":"test","permanent":permanent}]})).await;
+        let result = &response["result"];
+        assert_eq!(result["isError"], true);
+        assert_eq!(result["structuredContent"]["error_code"], code);
+        assert!(result["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains(code));
+    }
+    assert_eq!(
+        c.call("run_batch", json!({"commands":[42]})).await["error"]["code"],
+        -32602
+    );
+    assert_eq!(c.call("missing", json!({})).await["error"]["code"], -32601);
+    assert_eq!(
+        c.call("plan_commands", json!({"commands":["echo '"]}))
+            .await["result"]["isError"],
+        true
+    );
+    assert_eq!(
+        c.call("run_batch", json!({"commands":["false"]})).await["result"]["isError"],
+        true
+    );
+}
+
+#[tokio::test]
+async fn mcp_timeout_reaps_process_and_reports_reason() {
+    let mut c = Client::new();
+    let response = c
+        .call(
+            "run_batch",
+            json!({"commands":["sleep 30"],"timeout_secs":1}),
+        )
+        .await;
+    let data = &response["result"]["structuredContent"];
+    assert_eq!(response["result"]["isError"], true);
+    assert_eq!(data["results"]["j1"]["cancelled"], true);
+    assert!(data["results"]["j1"]["error"]
+        .as_str()
+        .unwrap()
+        .contains("timeout"));
+    assert!(data["logs"]["j1"][0].as_str().unwrap().contains("timeout"));
+    let status = c.call("get_status", json!({})).await;
+    let latest = &status["result"]["structuredContent"];
+    assert_eq!(latest["run_id"], data["run_id"]);
+    let pid = latest["statuses"]["j1"]["pid"].as_i64().unwrap();
+    assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
+}
+
+#[tokio::test]
+async fn mcp_live_logs_and_cancellation_are_isolated_by_run() {
+    let mut c = Client::new();
+    let start = c
+        .call(
+            "run_batch",
+            json!({"commands":["echo ready && sleep 30"],"background":true}),
+        )
+        .await;
+    let id = start["result"]["structuredContent"]["run_id"]
+        .as_str()
+        .unwrap();
+    let other = c
+        .call("run_batch", json!({"commands":["echo other"]}))
+        .await;
+    assert_ne!(other["result"]["structuredContent"]["run_id"], id);
+    let latest = c.call("get_logs", json!({"job_id":"j1"})).await;
+    assert_eq!(latest["result"]["structuredContent"]["lines"][0], "other");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let logs = c.call("get_logs", json!({"run_id":id,"job_id":"j1"})).await;
+            if logs["result"]["structuredContent"]["lines"][0] == "ready" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let status = c.call("get_status", json!({"run_id":id})).await;
+        assert_eq!(
+            status["result"]["structuredContent"]["statuses"]["j1"]["state"],
+            "running"
+        );
+        let cancel = c.call("cancel_run", json!({"run_id":id})).await;
+        assert_eq!(
+            cancel["result"]["structuredContent"]["cancellation_requested"],
+            true
+        );
+        loop {
+            let status = c.call("get_status", json!({"run_id":id})).await;
+            let data = &status["result"]["structuredContent"];
+            if data["finished"] == true {
+                assert_eq!(data["statuses"]["j1"]["state"], "cancelled");
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn foreground_request_accepts_cancellation_notification() {
+    let mut c = Client::new();
+    c.send(json!({"jsonrpc":"2.0","id":"batch","method":"tools/call","params":{"name":"run_batch","arguments":{"commands":["sleep 30"]}}})).await;
+    let status = c.call("get_status", json!({})).await;
+    assert!(status["result"]["structuredContent"]["run_id"].is_string());
+    c.send(
+        json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"batch"}}),
+    )
+    .await;
+    let response = c.read().await;
+    assert_eq!(response["id"], "batch");
+    assert_eq!(
+        response["result"]["structuredContent"]["results"]["j1"]["cancelled"],
+        true
+    );
+}

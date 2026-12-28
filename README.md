@@ -146,10 +146,15 @@ arbiter-mcp
 
 Ferramentas expostas (JSON não-interativo):
 - `plan_commands(commands, cwd?)` — retorna o grafo (`nodes`, `edges`), plano textual e conflitos.
-- `run_batch(commands, decisions?, actor="agent", jobs?, cwd?)` — valida decisões contra a política (`PRECEDENCE_LOCKED`, `CRITICAL_RESOURCE_LOCKED`, `POLICY_DENIED`, `REASON_REQUIRED`), executa e retorna resumo, logs por job e `audit_ids`.
-- `get_status()` — status dos jobs da última execução.
-- `get_logs(job_id)` — linhas de saída do job.
+- `run_batch(commands, decisions?, jobs?, cwd?, background?, timeout_secs?)` — valida as decisões e retorna um `run_id`. Por padrão, aguarda o lote e inclui resumo, resultados, logs e `audit_ids`. Com `background: true`, retorna após a validação. O limite opcional em segundos inteiros positivos vale para cada comando a partir do início da execução. Ao expirar, o Arbiter encerra o grupo de processos e registra o motivo no resultado e no log.
+- `get_status(run_id?)` — mostra o estado dos jobs. Quando `finished` for verdadeiro, `outcome` contém o resultado do lote sem os logs.
+- `get_logs(job_id, run_id?)` — linhas já recebidas, inclusive durante a execução.
+- `cancel_run(run_id)` — solicita o cancelamento dos jobs pendentes e em execução. Consulte `get_status` para confirmar o término.
 - `get_audit(limit?)` — últimos registros de `~/.local/state/arbiter/audit.jsonl`.
+
+O MCP sempre planeja e executa como agente. O servidor ignora qualquer `actor` enviado pelo cliente. Falhas de política e execução retornam `isError: true` com detalhes em `structuredContent`.
+
+Os estados e logs ficam em memória durante a sessão MCP. Sem `run_id`, as consultas usam o último lote aceito, mesmo que outro termine depois. Cada lote tem seu próprio escalonador. Agrupe no mesmo lote os comandos que precisam de arbitragem entre si. Ao fechar a entrada padrão, o servidor cancela os lotes em segundo plano.
 
 ### Trecho pronto para `AGENTS.md` / `CLAUDE.md`
 

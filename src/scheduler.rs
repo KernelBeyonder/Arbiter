@@ -181,6 +181,27 @@ pub async fn run_pty_command(
     cancel_flag: Arc<AtomicBool>,
     cancel_notify: Arc<Notify>,
 ) -> JobResult {
+    run_pty_with_timeout(
+        node,
+        on_output,
+        on_pid,
+        kill_timeout,
+        cancel_flag,
+        cancel_notify,
+        None,
+    )
+    .await
+}
+
+async fn run_pty_with_timeout(
+    node: &JobNode,
+    on_output: Option<OutputCallback>,
+    on_pid: Option<Box<dyn FnOnce(u32, i32) + Send>>,
+    kill_timeout: f64,
+    cancel_flag: Arc<AtomicBool>,
+    cancel_notify: Arc<Notify>,
+    timeout: Option<Duration>,
+) -> JobResult {
     let started_at = Instant::now();
     let mut output_lines = Vec::new();
 
@@ -290,6 +311,17 @@ pub async fn run_pty_command(
     let mut reader_eof = false;
     let mut child_exit: Option<i32> = None;
     let mut cancelled = false;
+    let mut error = None;
+    let deadline = async {
+        match timeout {
+            Some(duration) => {
+                tokio::time::sleep(duration).await;
+                duration
+            }
+            None => std::future::pending().await,
+        }
+    };
+    tokio::pin!(deadline);
     let mut drain_deadline = tokio::time::Instant::now();
 
     loop {
@@ -300,9 +332,11 @@ pub async fn run_pty_command(
             biased;
             _ = wait_for_flag(&cancel_flag, &cancel_notify) => {
                 cancelled = true;
-                terminate_pgid(pgid, kill_timeout).await;
-                let _ = child.wait().await;
-                child_exit = Some(-libc::SIGTERM);
+                break;
+            }
+            duration = &mut deadline, if child_exit.is_none() => {
+                cancelled = true;
+                error = Some(format!("Command timeout after {}s", duration.as_secs_f64()));
                 break;
             }
             status = child.wait(), if child_exit.is_none() => {
@@ -340,6 +374,12 @@ pub async fn run_pty_command(
         }
     }
 
+    if cancelled {
+        terminate_pgid(pgid, kill_timeout).await;
+        let _ = child.wait().await;
+        child_exit = Some(-libc::SIGTERM);
+    }
+
     if !buf.is_empty() {
         while buf.last() == Some(&b'\r') {
             buf.pop();
@@ -353,6 +393,12 @@ pub async fn run_pty_command(
         }
     }
 
+    if let Some(reason) = &error {
+        if let Some(cb) = &on_output {
+            cb(&node.id, reason);
+        }
+        output_lines.push(reason.clone());
+    }
     JobResult {
         job_id: node.id.clone(),
         command: node.raw.clone(),
@@ -361,13 +407,14 @@ pub async fn run_pty_command(
         finished_at: Instant::now(),
         output: output_lines,
         cancelled,
-        error: None,
+        error,
     }
 }
 
 pub struct Scheduler {
     pub max_jobs: usize,
     pub kill_timeout: f64,
+    pub command_timeout: Option<Duration>,
     pub statuses: Arc<Mutex<HashMap<String, JobStatus>>>,
     pub logs: Arc<Mutex<HashMap<String, Vec<String>>>>,
     cancel_flag: Arc<AtomicBool>,
@@ -382,6 +429,7 @@ impl Scheduler {
         Self {
             max_jobs: max_jobs.unwrap_or(default_jobs).max(1),
             kill_timeout,
+            command_timeout: None,
             statuses: Arc::new(Mutex::new(HashMap::new())),
             logs: Arc::new(Mutex::new(HashMap::new())),
             cancel_flag: Arc::new(AtomicBool::new(false)),
@@ -393,6 +441,25 @@ impl Scheduler {
     pub fn cancel_all(&self) {
         self.cancel_flag.store(true, Ordering::SeqCst);
         self.cancel_notify.notify_waiters();
+    }
+
+    pub(crate) fn initialize_jobs(&self, nodes: &[JobNode]) {
+        let mut st_map = self.statuses.lock().unwrap();
+        let mut lg_map = self.logs.lock().unwrap();
+        for n in nodes {
+            st_map.insert(
+                n.id.clone(),
+                JobStatus {
+                    job_id: n.id.clone(),
+                    command: n.raw.clone(),
+                    state: "pending".to_string(),
+                    pid: None,
+                    pgid: None,
+                    exit_code: None,
+                },
+            );
+            lg_map.insert(n.id.clone(), Vec::new());
+        }
     }
 
     pub async fn run(
@@ -434,24 +501,7 @@ impl Scheduler {
             }
         }
 
-        {
-            let mut st_map = self.statuses.lock().unwrap();
-            let mut lg_map = self.logs.lock().unwrap();
-            for n in &ordered {
-                st_map.insert(
-                    n.id.clone(),
-                    JobStatus {
-                        job_id: n.id.clone(),
-                        command: n.raw.clone(),
-                        state: "pending".to_string(),
-                        pid: None,
-                        pgid: None,
-                        exit_code: None,
-                    },
-                );
-                lg_map.insert(n.id.clone(), Vec::new());
-            }
-        }
+        self.initialize_jobs(&ordered);
 
         let mut handles = tokio::task::JoinSet::new();
 
@@ -483,6 +533,7 @@ impl Scheduler {
             let cancel_flag = self.cancel_flag.clone();
             let cancel_notify = self.cancel_notify.clone();
             let kill_timeout = self.kill_timeout;
+            let timeout = self.command_timeout;
 
             handles.spawn(async move {
                 let update_status = |state: Option<&str>,
@@ -567,13 +618,14 @@ impl Scheduler {
                     }
                 });
 
-                let res = run_pty_command(
+                let res = run_pty_with_timeout(
                     &node,
                     Some(out_wrapper),
                     Some(on_pid),
                     kill_timeout,
                     cancel_flag,
                     cancel_notify,
+                    timeout,
                 )
                 .await;
 
