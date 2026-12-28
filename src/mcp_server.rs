@@ -60,7 +60,7 @@ pub fn plan_commands(commands: &[String], cwd: Option<&str>) -> Result<Value, St
         commands,
         cwd,
         None,
-        Actor::Human,
+        Actor::Agent,
         Some(&policy.config.resources),
     )?;
     policy.apply_saved_rules(&mut graph);
@@ -89,12 +89,13 @@ pub fn plan_commands(commands: &[String], cwd: Option<&str>) -> Result<Value, St
 pub async fn run_batch(
     commands: &[String],
     decisions: Option<&[Value]>,
-    actor: Actor,
+    _actor: Actor,
     jobs: Option<usize>,
     cwd: Option<&str>,
     audit_path: Option<&str>,
     global_profile_path: Option<&str>,
 ) -> Value {
+    let actor = Actor::Agent;
     let g_path = global_profile_path.map(PathBuf::from);
     let policy = PolicyEngine::new(cwd, g_path.as_deref(), None);
     let audit = AuditLogger::new(audit_path.map(PathBuf::from));
@@ -288,7 +289,6 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "commands": { "type": "array", "items": { "type": "string" } },
                     "decisions": { "type": "array", "items": { "type": "object" } },
-                    "actor": { "type": "string", "enum": ["human", "agent", "system"], "default": "agent" },
                     "jobs": { "type": "integer" },
                     "cwd": { "type": "string" },
                     "audit_path": { "type": "string" },
@@ -348,11 +348,6 @@ async fn handle_tool_call(name: &str, args: &Value) -> Result<Value, String> {
                 })
                 .unwrap_or_default();
             let decisions = args.get("decisions").and_then(|v| v.as_array()).cloned();
-            let actor = match args.get("actor").and_then(|v| v.as_str()) {
-                Some("human") => Actor::Human,
-                Some("system") => Actor::System,
-                _ => Actor::Agent,
-            };
             let jobs = args
                 .get("jobs")
                 .and_then(|v| v.as_u64())
@@ -363,7 +358,7 @@ async fn handle_tool_call(name: &str, args: &Value) -> Result<Value, String> {
             Ok(run_batch(
                 &cmds,
                 decisions.as_deref(),
-                actor,
+                Actor::Agent,
                 jobs,
                 cwd,
                 audit_path,
