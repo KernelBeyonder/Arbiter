@@ -202,9 +202,13 @@ struct Client {
 
 impl Client {
     fn new() -> Self {
+        Self::with_history(100)
+    }
+    fn with_history(limit: usize) -> Self {
         let dir = TempDir::new().unwrap();
         let mut child = Command::new(env!("CARGO_BIN_EXE_arbiter-mcp"))
             .current_dir(dir.path())
+            .env("ARBITER_MCP_HISTORY_LIMIT", limit.to_string())
             .env("XDG_STATE_HOME", dir.path())
             .env("XDG_CONFIG_HOME", dir.path())
             .stdin(Stdio::piped())
@@ -291,6 +295,9 @@ async fn mcp_timeout_reaps_process_and_reports_reason() {
         .await;
     let data = &response["result"]["structuredContent"];
     assert_eq!(response["result"]["isError"], true);
+    assert_eq!(data["results"]["j1"]["state"], "timed_out");
+    assert_eq!(data["summary"]["timed_out"], 1);
+    assert_eq!(data["summary"]["failed"], 0);
     assert_eq!(data["results"]["j1"]["cancelled"], true);
     assert!(data["results"]["j1"]["error"]
         .as_str()
@@ -414,6 +421,9 @@ async fn critical_resource_is_exclusive_across_mcp_runs() {
     c.wait_job(&owner, "j1", "running").await;
     let queued = c.start_job("echo queued --resources=apt-lists,dpkg").await;
     assert!(c.wait_job(&queued, "j1", "waiting").await["pid"].is_null());
+    let listing = c.data("list_runs", json!({})).await;
+    assert_eq!(listing["runs"][0]["state"], "waiting");
+    assert_eq!(listing["runs"][1]["state"], "running");
     let independent = c
         .call(
             "run_batch",
@@ -469,4 +479,148 @@ decided_by = "human"
     c.wait_job(&other, "j1", "waiting").await;
     c.call("cancel_run", json!({"run_id":owner})).await;
     c.wait_job(&other, "j1", "done").await;
+}
+
+impl Client {
+    async fn data(&mut self, name: &str, args: Value) -> Value {
+        let mut reply = self.call(name, args).await;
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        reply["result"]["structuredContent"].take()
+    }
+}
+
+#[tokio::test]
+async fn compact_views_and_absolute_log_cursors() {
+    let mut c = Client::new();
+    let commands = json!(["echo a --resources=dpkg", "echo b --resources=dpkg"]);
+    let plan = c
+        .data("plan_commands", json!({"commands":commands,"compact":true}))
+        .await;
+    assert_eq!(
+        plan["graph"]["edges"][0]["shared_resources"],
+        json!(["dpkg"])
+    );
+    assert!(plan.get("plan_text").is_none());
+    let result = c
+        .data(
+            "run_batch",
+            json!({"commands":["seq 10005"],"compact":true}),
+        )
+        .await;
+    assert!(result.get("logs").is_none());
+    assert_eq!(result["truncated_jobs"], json!(["j1"]));
+    let page = c
+        .data("get_logs", json!({"job_id":"j1","offset":0,"limit":2}))
+        .await;
+    assert_eq!(page["first_offset"], 5);
+    assert_eq!(page["lines"], json!(["6", "7"]));
+    assert_eq!(page["has_more"], true);
+    let more = c
+        .data(
+            "get_logs",
+            json!({"job_id":"j1","offset":page["next_offset"],"limit":1}),
+        )
+        .await;
+    assert_eq!(more["lines"], json!(["8"]));
+    let tail = c.data("get_logs", json!({"job_id":"j1","tail":1})).await;
+    assert_eq!(tail["lines"], json!(["10005"]));
+    let end = c
+        .data(
+            "get_logs",
+            json!({"job_id":"j1","offset":tail["next_offset"]}),
+        )
+        .await;
+    assert_eq!(end["lines"], json!([]));
+    assert_eq!(end["has_more"], false);
+    assert_eq!(
+        c.call("get_logs", json!({"job_id":"j1","offset":1,"tail":1}))
+            .await["error"]["code"],
+        -32602
+    );
+}
+
+#[tokio::test]
+async fn oversized_unterminated_line_is_truncated() {
+    let mut c = Client::new();
+    // Large printf field widths are not portable across coreutils implementations.
+    std::fs::write(c._dir.path().join("long.txt"), vec![b'x'; 100_000]).unwrap();
+    let huge = c
+        .data("run_batch", json!({"commands":["cat long.txt"]}))
+        .await;
+    assert_eq!(huge["truncated_jobs"], json!(["j1"]));
+    assert_eq!(huge["logs"]["j1"][0].as_str().unwrap().len(), 65536);
+}
+
+#[tokio::test]
+async fn waits_allow_other_requests_and_do_not_cancel_the_run() {
+    let mut c = Client::with_history(1);
+    let id = c.start_job("sleep 8 --resources=cpu").await;
+    let wait = json!({"jsonrpc":"2.0","id":"wait","method":"tools/call","params":{"name":"wait_run","arguments":{"run_id":id,"timeout_secs":4}}});
+    c.send(wait.clone()).await;
+    c.send(json!({"jsonrpc":"2.0","id":7,"method":"ping"}))
+        .await;
+    assert_eq!(c.read().await["id"], 7);
+    c.send(
+        json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"wait"}}),
+    )
+    .await;
+    let polled = c
+        .data("wait_run", json!({"run_id":id,"timeout_secs":1}))
+        .await;
+    assert_eq!(polled["finished"], false);
+    assert_eq!(polled["state"], "running");
+    let old = c.data("run_batch", json!({"commands":["echo old"]})).await;
+    let new = c.data("run_batch", json!({"commands":["echo new"]})).await;
+    let list = c.data("list_runs", json!({})).await;
+    assert_eq!(list["runs"].as_array().unwrap().len(), 2);
+    assert_eq!(list["runs"][0]["run_id"], new["run_id"]);
+    assert_eq!(list["runs"][1]["run_id"], id);
+    assert_eq!(
+        c.call("get_status", json!({"run_id":old["run_id"]})).await["result"]["isError"],
+        true
+    );
+    c.send(wait).await;
+    c.data("cancel_run", json!({"run_id":id})).await;
+    let reply = c.read().await;
+    assert_eq!(reply["id"], "wait");
+    let done = &reply["result"]["structuredContent"];
+    assert_eq!(done["state"], "cancelled");
+    assert_eq!(done["outcome"]["summary"]["cancelled"], 1);
+    assert_eq!(
+        c.data("get_status", json!({})).await["run_id"],
+        new["run_id"]
+    );
+}
+
+#[tokio::test]
+async fn identify_failed_run_after_another_batch_reuses_job_id() {
+    let mut c = Client::new();
+    let command = "sh -c 'echo first; echo second; echo third; echo failed >&2; exit 7'";
+    let start = c
+        .data(
+            "run_batch",
+            json!({"commands":[command],"background":true,"label":"Check build"}),
+        )
+        .await;
+    let done = c.data("wait_run", json!({"run_id":start["run_id"]})).await;
+    assert_eq!(
+        done["statuses"]["j1"]["output_tail"],
+        json!(["second", "third", "failed"])
+    );
+    c.data("run_batch", json!({"commands":["echo newer"]}))
+        .await;
+    let runs = c.data("list_runs", json!({})).await;
+    let older = &runs["runs"][1];
+    assert_eq!(older["label"], "Check build");
+    assert_eq!(older["command_preview"], command);
+    assert_eq!(older["state"], "failed");
+    let status = c
+        .data("get_status", json!({"run_id":older["run_id"]}))
+        .await;
+    assert_eq!(status, done);
+    assert_eq!(
+        c.call("run_batch", json!({"commands":["true"],"label":" "}))
+            .await["error"]["code"],
+        -32602
+    );
 }

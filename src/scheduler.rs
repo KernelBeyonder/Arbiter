@@ -1,6 +1,6 @@
 //! Async PTY scheduler with process-group isolation and resource arbitration.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -153,26 +153,6 @@ fn cancelled_result(node: &JobNode) -> JobResult {
     }
 }
 
-fn drain_lines(
-    buf: &mut Vec<u8>,
-    output_lines: &mut Vec<String>,
-    job_id: &str,
-    on_output: Option<&OutputCallback>,
-) {
-    while let Some(nl) = buf.iter().position(|&b| b == b'\n') {
-        let mut raw_line = buf[..nl].to_vec();
-        buf.drain(..=nl);
-        while raw_line.last() == Some(&b'\r') {
-            raw_line.pop();
-        }
-        let text = String::from_utf8_lossy(&raw_line).into_owned();
-        output_lines.push(text.clone());
-        if let Some(cb) = on_output {
-            cb(job_id, &text);
-        }
-    }
-}
-
 pub async fn run_pty_command(
     node: &JobNode,
     on_output: Option<OutputCallback>,
@@ -188,9 +168,15 @@ pub async fn run_pty_command(
         kill_timeout,
         cancel_flag,
         cancel_notify,
-        None,
+        PtyOptions::default(),
     )
     .await
+}
+
+#[derive(Default)]
+struct PtyOptions {
+    timeout: Option<Duration>,
+    streaming: bool,
 }
 
 async fn run_pty_with_timeout(
@@ -200,8 +186,9 @@ async fn run_pty_with_timeout(
     kill_timeout: f64,
     cancel_flag: Arc<AtomicBool>,
     cancel_notify: Arc<Notify>,
-    timeout: Option<Duration>,
+    options: PtyOptions,
 ) -> JobResult {
+    let PtyOptions { timeout, streaming } = options;
     let started_at = Instant::now();
     let mut output_lines = Vec::new();
 
@@ -306,6 +293,14 @@ async fn run_pty_with_timeout(
         cb(pid, pgid);
     }
 
+    let mut emit = |text: &str| {
+        if let Some(cb) = &on_output {
+            cb(&node.id, text);
+        }
+        if !streaming {
+            output_lines.push(text.to_owned());
+        }
+    };
     let mut buf = Vec::new();
     let mut tmp = [0u8; 4096];
     let mut reader_eof = false;
@@ -356,9 +351,20 @@ async fn run_pty_with_timeout(
                         let n = unsafe { libc::read(g.get_inner().as_raw_fd(), tmp.as_mut_ptr().cast(), tmp.len()) };
                         if n > 0 {
                             let chunk = &tmp[..n as usize];
-                            buf.extend_from_slice(chunk);
-                            if chunk.contains(&b'\n') {
-                                drain_lines(&mut buf, &mut output_lines, &node.id, on_output.as_ref());
+                            for part in chunk.split_inclusive(|&b| b == b'\n') {
+                                let newline = part.ends_with(b"\n");
+                                let content = &part[..part.len() - usize::from(newline)];
+                                // Keep one extra byte to signal truncation, even
+                                // if the child never terminates the line.
+                                let len = if streaming {
+                                    content.len().min((MAX_LINE + 1).saturating_sub(buf.len()))
+                                } else { content.len() };
+                                buf.extend_from_slice(&content[..len]);
+                                if newline {
+                                    let line = String::from_utf8_lossy(&buf);
+                                    emit(line.trim_end_matches('\r'));
+                                    buf.clear();
+                                }
                             }
                         } else if n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock {
                             g.clear_ready();
@@ -384,20 +390,13 @@ async fn run_pty_with_timeout(
         while buf.last() == Some(&b'\r') {
             buf.pop();
         }
-        let text = String::from_utf8_lossy(&buf).into_owned();
-        if !text.is_empty() {
-            output_lines.push(text.clone());
-            if let Some(cb) = &on_output {
-                cb(&node.id, &text);
-            }
+        if !buf.is_empty() {
+            emit(&String::from_utf8_lossy(&buf));
         }
     }
 
     if let Some(reason) = &error {
-        if let Some(cb) = &on_output {
-            cb(&node.id, reason);
-        }
-        output_lines.push(reason.clone());
+        emit(reason);
     }
     JobResult {
         job_id: node.id.clone(),
@@ -469,7 +468,40 @@ impl Drop for Claim<'_> {
     }
 }
 
+// MCP retains one rolling window per job. Absolute line numbers survive eviction.
+#[derive(Default)]
+pub(crate) struct LogWindow {
+    pub lines: VecDeque<String>,
+    pub first: usize,
+    pub truncated: bool,
+    bytes: usize,
+}
+
+const MAX_LINE: usize = 64 * 1024;
+
+impl LogWindow {
+    fn push(&mut self, line: &str) {
+        let mut line = line.to_owned();
+        if line.len() > MAX_LINE {
+            let mut end = MAX_LINE;
+            while !line.is_char_boundary(end) {
+                end -= 1;
+            }
+            line.truncate(end);
+            self.truncated = true;
+        }
+        self.bytes += line.len();
+        self.lines.push_back(line);
+        while self.lines.len() > 10_000 || self.bytes > 1024 * 1024 {
+            self.bytes -= self.lines.pop_front().unwrap().len();
+            self.first += 1;
+            self.truncated = true;
+        }
+    }
+}
+
 pub struct Scheduler {
+    pub(crate) windows: HashMap<String, Arc<Mutex<LogWindow>>>,
     pub(crate) run_resources: Option<Arc<RunResources>>,
     pub max_jobs: usize,
     pub kill_timeout: f64,
@@ -490,11 +522,16 @@ impl Scheduler {
             kill_timeout,
             command_timeout: None,
             run_resources: None,
+            windows: HashMap::new(),
             statuses: Arc::new(Mutex::new(HashMap::new())),
             logs: Arc::new(Mutex::new(HashMap::new())),
             cancel_flag: Arc::new(AtomicBool::new(false)),
             cancel_notify: Arc::new(Notify::new()),
         }
+    }
+
+    pub(crate) fn cancelling(&self) -> bool {
+        self.cancel_flag.load(Ordering::SeqCst)
     }
 
     /// Cancel this batch and any later runs on this instance.
@@ -586,6 +623,8 @@ impl Scheduler {
             let global_sem = global_sem.clone();
             let statuses = self.statuses.clone();
             let logs = self.logs.clone();
+            let window = self.windows.get(&node.id).cloned();
+            let streaming = window.is_some();
             let on_output = on_output.clone();
             let on_status = on_status.clone();
             let pre_job_hook = pre_job_hook.clone();
@@ -682,7 +721,9 @@ impl Scheduler {
                 let logs_cb = logs.clone();
                 let on_out_cb = on_output.clone();
                 let out_wrapper: OutputCallback = Arc::new(move |jid: &str, line: &str| {
-                    {
+                    if let Some(window) = &window {
+                        window.lock().unwrap().push(line);
+                    } else {
                         let mut lg = logs_cb.lock().unwrap();
                         if let Some(v) = lg.get_mut(jid) {
                             v.push(line.to_string());
@@ -716,7 +757,7 @@ impl Scheduler {
                     kill_timeout,
                     cancel_flag,
                     cancel_notify,
-                    timeout,
+                    PtyOptions { timeout, streaming },
                 )
                 .await;
 

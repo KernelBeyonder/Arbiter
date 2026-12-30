@@ -155,14 +155,24 @@ arbiter-mcp
 ```
 
 Ferramentas expostas (JSON não-interativo):
-- `plan_commands(commands, cwd?)` — retorna o grafo (`nodes`, `edges`), plano textual e conflitos.
-- `run_batch(commands, decisions?, jobs?, cwd?, background?, timeout_secs?)` — valida as decisões e retorna um `run_id`. Por padrão, aguarda o lote e inclui resumo, resultados, logs e `audit_ids`. Com `background: true`, retorna após a validação. O limite opcional em segundos inteiros positivos vale para cada comando a partir do início da execução. Ao expirar, o Arbiter encerra o grupo de processos e registra o motivo no resultado e no log.
+- `plan_commands(commands, cwd?, compact?)` — retorna o grafo (`nodes`, `edges`), plano textual e conflitos. Com `compact: true`, retorna apenas o grafo resumido com comandos, dependências e decisões.
+- `run_batch(commands, decisions?, jobs?, cwd?, background?, timeout_secs?, compact?, label?)` — valida as decisões e retorna um `run_id`. Use `label` para dar ao lote um nome de até 80 caracteres. Por padrão, aguarda o lote e inclui resumo, resultados, logs e `audit_ids`. Use `compact: true` para omitir os logs da resposta e consultá-los depois. Com `background: true`, retorna após a validação. O limite opcional em segundos inteiros positivos vale para cada comando a partir do início da execução. Ao expirar, o Arbiter encerra o grupo de processos e registra o motivo no resultado e no log.
 - `get_status(run_id?)` — mostra o estado dos jobs. Quando `finished` for verdadeiro, `outcome` contém o resultado do lote sem os logs.
-- `get_logs(job_id, run_id?)` — linhas já recebidas, inclusive durante a execução.
+- `list_runs(limit?)` — lista os lotes do mais recente ao mais antigo, com ID, nome, prévia do primeiro comando (até 96 caracteres), início, estado, quantidade de jobs e resumo. O limite padrão é 20. Aumente-o se `has_more` for verdadeiro.
+- `wait_run(run_id, timeout_secs?)` — retorna o mesmo formato de `get_status`. Aguarda até 30 segundos por padrão (0 a 300). Se o prazo vencer, retorna `finished: false` e o lote continua. Cancelar a requisição de espera também preserva o lote.
+- `get_logs(job_id, run_id?, offset?, limit?, tail?)` — retorna as linhas disponíveis. Use `tail` para começar pelas últimas linhas ou `offset` para ler a partir de um índice absoluto iniciado em zero. O parâmetro `limit` restringe a quantidade de linhas retornadas.
 - `cancel_run(run_id)` — solicita o cancelamento dos jobs pendentes e em execução. Consulte `get_status` para confirmar o término.
 - `get_audit(limit?)` — últimos registros de `~/.local/state/arbiter/audit.jsonl`.
 
 O MCP sempre planeja e executa como agente. O servidor ignora qualquer `actor` enviado pelo cliente. Falhas de política e execução retornam `isError: true` com detalhes em `structuredContent`.
+
+Os IDs dos jobs recomeçam em `j1` a cada lote. Com vários lotes, informe sempre o `run_id`. Para jobs com estado `failed`, `get_status` e `wait_run` incluem `output_tail` com até três linhas não vazias da saída combinada de stdout e stderr, limitadas a 240 caracteres por linha.
+
+Para acompanhar um job, peça `{"job_id":"j1","tail":20}` com o `run_id` do lote. Na próxima chamada, substitua `tail` por `offset` com o valor de `next_offset`. Se `has_more` for verdadeiro, há mais linhas disponíveis agora. Uma página vazia não indica o fim do job.
+
+Cada job mantém até 10.000 linhas e 1 MiB de texto, com até 64 KiB por linha. O servidor descarta as linhas mais antigas e corta o excesso de linhas longas. Confira `truncated` em `get_logs` e `truncated_jobs` no resultado. Se o índice solicitado for menor que `first_offset`, a leitura começa na primeira linha ainda disponível.
+
+O servidor mantém os 100 lotes concluídos mais recentes em ordem de submissão. Defina `ARBITER_MCP_HISTORY_LIMIT` com um inteiro positivo para ajustar esse limite. Lotes ativos não são descartados. O campo `state` do lote distingue `waiting`, `running`, `cancelling`, `cancelled`, `timed_out`, `failed` e `done`. No resumo, `failed` agora exclui os jobs contabilizados em `cancelled` e `timed_out`. Consulte `ok` para verificar o sucesso do lote.
 
 Os estados e logs ficam em memória durante a sessão MCP. Sem `run_id`, as consultas usam o último lote aceito, mesmo que outro termine depois. Na mesma sessão MCP, jobs de lotes diferentes aguardam sua vez quando compartilham um recurso crítico serial, como `dpkg` ou `apt-lists`. Isso também vale para recursos definidos com `critical = true` e `mode = "serial"` nos perfis dos lotes. Uma permissão de paralelismo salva para um par não se estende a outros lotes. O cancelamento e o limite de jobs continuam independentes por lote. Agrupe no mesmo lote os comandos que dependem de precedência ou de outros conflitos de leitura e escrita. Processos MCP distintos não compartilham essa coordenação. Ao fechar a entrada padrão, o servidor cancela os lotes em segundo plano.
 
