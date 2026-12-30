@@ -537,8 +537,15 @@ async fn compact_views_and_absolute_log_cursors() {
             .await["error"]["code"],
         -32602
     );
+}
+
+#[tokio::test]
+async fn oversized_unterminated_line_is_truncated() {
+    let mut c = Client::new();
+    // Large printf field widths are not portable across coreutils implementations.
+    std::fs::write(c._dir.path().join("long.txt"), vec![b'x'; 100_000]).unwrap();
     let huge = c
-        .data("run_batch", json!({"commands":["printf %100000s x"]}))
+        .data("run_batch", json!({"commands":["cat long.txt"]}))
         .await;
     assert_eq!(huge["truncated_jobs"], json!(["j1"]));
     assert_eq!(huge["logs"]["j1"][0].as_str().unwrap().len(), 65536);
